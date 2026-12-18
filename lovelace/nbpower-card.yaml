@@ -1,137 +1,61 @@
-# NB Power usage dashboard card
+# NB Power usage dashboard
 #
-# Requirements:
-#   - custom:apexcharts-card (https://github.com/RomRider/apexcharts-card)
+# Uses only built-in cards. The integration imports NB Power's hourly data
+# into long-term statistics named after your account number:
+#   nbpower:<account>_energy       kWh per hour
+#   nbpower:<account>_cost         $ per hour
+#   nbpower:<account>_temperature  outdoor temperature per hour
 #
-# Replace the entity IDs below with the ones created by your NB Power integration.
-# The suggested defaults are:
-#   sensor.nb_power_15_minute_energy_series
-#   sensor.nb_power_15_minute_cost_series
-#   sensor.nb_power_hourly_energy_series
-#   sensor.nb_power_hourly_cost_series
-#   sensor.nb_power_daily_energy_series
-#   sensor.nb_power_daily_cost_series
-#   sensor.nb_power_monthly_energy_series
-#   sensor.nb_power_monthly_cost_series
+# Replace ACCOUNT below with your account number (the NB Power entry's title
+# under Settings → Devices & Services). Then paste this into a dashboard:
+# Edit dashboard → ⋮ → Raw configuration editor, or add a Manual card.
 #
-# Add this file as a manual dashboard (Lovelace → ⋮ → Raw configuration editor → !include).
+# NB Power publishes each day about a day late, so the newest bars are
+# yesterday's.
 type: vertical-stack
 cards:
-  - type: custom:apexcharts-card
-    header:
-      show: true
-      title: NB Power 15 Minute Usage
-    graph_span: 72h
-    span:
-      start: day
-    yaxis:
-      - id: kwh
-        title: kWh
-        decimals: 2
-      - id: dollars
-        title: $
-        decimals: 2
-        opposite: true
-    series:
-      - entity: sensor.nb_power_15_minute_energy_series
+  - type: statistics-graph
+    title: Hourly energy (last 3 days)
+    entities:
+      - entity: nbpower:ACCOUNT_energy
         name: kWh
-        yaxis_id: kwh
-        type: column
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.usage_kwh ?? 0]);
-      - entity: sensor.nb_power_15_minute_cost_series
-        name: $
-        yaxis_id: dollars
-        type: line
-        curve: smooth
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.cost ?? 0]);
-  - type: custom:apexcharts-card
-    header:
-      show: true
-      title: NB Power Hourly Usage
-    graph_span: 30d
-    yaxis:
-      - id: kwh
-        title: kWh
-        decimals: 2
-      - id: dollars
-        title: $
-        decimals: 2
-        opposite: true
-    series:
-      - entity: sensor.nb_power_hourly_energy_series
+    stat_types: [change]
+    period: hour
+    days_to_show: 3
+    chart_type: bar
+  - type: statistics-graph
+    title: Hourly outdoor temperature (last 3 days)
+    entities:
+      - entity: nbpower:ACCOUNT_temperature
+        name: Temperature
+    stat_types: [mean]
+    period: hour
+    days_to_show: 3
+    chart_type: line
+  - type: statistics-graph
+    title: Daily energy (last 30 days)
+    entities:
+      - entity: nbpower:ACCOUNT_energy
         name: kWh
-        yaxis_id: kwh
-        type: column
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.usage_kwh ?? 0]);
-      - entity: sensor.nb_power_hourly_cost_series
-        name: $
-        yaxis_id: dollars
-        type: line
-        curve: smooth
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.cost ?? 0]);
-  - type: custom:apexcharts-card
-    header:
-      show: true
-      title: NB Power Daily Usage
-    graph_span: 400d
-    yaxis:
-      - id: kwh
-        title: kWh
-        decimals: 2
-      - id: dollars
-        title: $
-        decimals: 2
-        opposite: true
-    series:
-      - entity: sensor.nb_power_daily_energy_series
+    stat_types: [change]
+    period: day
+    days_to_show: 30
+    chart_type: bar
+  - type: statistics-graph
+    title: Daily cost (last 30 days)
+    entities:
+      - entity: nbpower:ACCOUNT_cost
+        name: Cost
+    stat_types: [change]
+    period: day
+    days_to_show: 30
+    chart_type: bar
+  - type: statistics-graph
+    title: Monthly energy (last 13 months)
+    entities:
+      - entity: nbpower:ACCOUNT_energy
         name: kWh
-        yaxis_id: kwh
-        type: column
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.usage_kwh ?? 0]);
-      - entity: sensor.nb_power_daily_cost_series
-        name: $
-        yaxis_id: dollars
-        type: line
-        curve: smooth
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.cost ?? 0]);
-  - type: custom:apexcharts-card
-    header:
-      show: true
-      title: NB Power Monthly Usage
-    graph_span: 60mo
-    yaxis:
-      - id: kwh
-        title: kWh
-        decimals: 2
-      - id: dollars
-        title: $
-        decimals: 2
-        opposite: true
-    series:
-      - entity: sensor.nb_power_monthly_energy_series
-        name: kWh
-        yaxis_id: kwh
-        type: column
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.usage_kwh ?? 0]);
-      - entity: sensor.nb_power_monthly_cost_series
-        name: $
-        yaxis_id: dollars
-        type: line
-        curve: smooth
-        data_generator: |
-          const rows = entity?.attributes?.rows ?? [];
-          return rows.map((row) => [row.datetime ?? `${row.date}T00:00:00`, row.value ?? row.cost ?? 0]);
+    stat_types: [change]
+    period: month
+    days_to_show: 400
+    chart_type: bar

@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
+from datetime import timedelta
+
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -14,6 +17,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MIN_SCAN_INTERVAL,
+    STATISTICS_SYNC_INTERVAL,
 )
 from .coordinator import NBPowerDataUpdateCoordinator
 from .helpers import async_create_nbpower_client
@@ -62,8 +66,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    # Hourly data appears about a day late, at no fixed time. Checking every
+    # couple of hours costs nothing when there is nothing new: the sync only
+    # makes a request when a whole day is missing.
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            coordinator.async_schedule_statistics_sync,
+            timedelta(seconds=STATISTICS_SYNC_INTERVAL),
+        )
+    )
+    # Options (fixed charge, tax) only change how the projected bill is
+    # computed from data already fetched, so the sensors just recompute.
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def _async_entry_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Refresh sensor states after the entry's options change."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        coordinator.async_update_listeners()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

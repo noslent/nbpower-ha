@@ -1,16 +1,17 @@
 """DataUpdateCoordinator for the NB Power integration."""
 from __future__ import annotations
 
-from datetime import date, timedelta
+import asyncio
+from datetime import timedelta
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.util import dt as dt_util
+
 from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_METER_NUMBER,
@@ -20,7 +21,8 @@ from .const import (
     DOMAIN,
     MIN_SCAN_INTERVAL,
 )
-from .usage_statistics import async_import_daily_statistics
+from .cycles import summarize_cycles
+from .usage_statistics import HourlyStatisticsImporter
 
 if TYPE_CHECKING:
     from .api import NBPowerClient
@@ -39,6 +41,7 @@ class NBPowerDataUpdateCoordinator(DataUpdateCoordinator[dict]):
     ) -> None:
         """Initialize coordinator."""
         data = entry.data
+        self.entry = entry
         self._username = data[CONF_USERNAME]
         self._password = data[CONF_PASSWORD]
         self._scan_interval = max(
@@ -49,6 +52,8 @@ class NBPowerDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         self._utility_account_number = data.get(CONF_UTILITY_ACCOUNT_NUMBER)
         self._meter_number = data.get(CONF_METER_NUMBER)
         self.client = client
+        self.statistics = HourlyStatisticsImporter(hass, entry, client, self._async_bootstrap)
+        self._statistics_task: asyncio.Task | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -104,24 +109,43 @@ class NBPowerDataUpdateCoordinator(DataUpdateCoordinator[dict]):
                 raise UpdateFailed(f"Error updating NB Power data: {err2}") from err2
 
     async def _async_fetch_all(self) -> dict:
-        """Fetch the latest monthly summary data."""
+        """Fetch the cycle summary and the latest day, then sync hourly statistics."""
+        summary = await self.client.fetch_summary()
+        cycles = summary.pop("cycles", [])
+        combined: dict[str, Any] = {**summary, "summary": summary}
+        combined.update(summarize_cycles(cycles))
+        combined["rate_plan"] = self.client.rate_plan
 
-        today = date.today()
-        summary = await self.client.fetch_mtd(today)
-        combined: dict = {**summary}
-        combined["summary"] = summary
-
-        # Per-day usage goes into long-term statistics (for the Energy dashboard).
-        # A failure here must not take down the month-to-date sensors.
+        # The newest day in the daily window, for the "previous day" sensors.
+        # A failure here must not take down the cycle sensors.
         try:
-            rows = await self.client.fetch_daily(today)
-            await async_import_daily_statistics(
-                self.hass,
-                self.client.account_number or "account",
-                rows,
-                dt_util.now().date(),
-            )
+            days = await self.client.fetch_daily()
+            if days:
+                combined["previous_day"] = days[-1]
+                # Kept across refreshes: the window moves on each cycle, and
+                # older days may still be needed to fill a gap.
+                self.statistics.daily_totals.update(
+                    {d["date"]: (d["kwh"], d["cost"]) for d in days}
+                )
         except Exception as err:  # pylint: disable=broad-except
-            _LOGGER.warning("NB Power daily statistics import failed: %s", err)
+            _LOGGER.warning("NB Power daily usage fetch failed: %s", err)
 
+        if combined.get("history_start"):
+            self.statistics.history_start = combined["history_start"]
+        self.async_schedule_statistics_sync()
         return combined
+
+    @callback
+    def async_schedule_statistics_sync(self, *_: Any) -> None:
+        """Start a background hourly statistics sync unless one is running.
+
+        It runs in the background because the first one imports the account's
+        whole history (about 16 requests for 16 months), which would otherwise
+        hold up Home Assistant's startup.
+        """
+        if self._statistics_task is not None and not self._statistics_task.done():
+            return
+        # Tied to the config entry, so unloading the entry cancels it.
+        self._statistics_task = self.entry.async_create_background_task(
+            self.hass, self.statistics.async_sync(), f"{DOMAIN}_statistics_sync"
+        )

@@ -1,5 +1,8 @@
 {
   "name": "NB Power",
   "render_readme": true,
-  "domains": ["nbpower"]
+  "domains": [
+    "nbpower"
+  ],
+  "homeassistant": "2024.12.0"
 }

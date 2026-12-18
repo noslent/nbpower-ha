@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import date, timedelta
+from datetime import date
 from typing import Optional, Dict, Any
 from urllib.parse import urljoin
 
@@ -11,8 +11,12 @@ from .const import BASE, WIDGET_API
 
 _LOGGER = logging.getLogger(__name__)
 
-VALID_MODES = {"Mi", "H", "D", "M", "S"}  # 15min, Hourly, Daily, Monthly, Seasonal
+# The API also accepts "Mi" (15-minute), but returns no rows for it.
+VALID_MODES = {"H", "D", "M", "S"}  # Hourly, Daily, Monthly, Seasonal
 VALID_TYPES = {"K", "D"}                  # K (kWh/kW), D (dollars)
+
+# Sent when the meter lookup gives no rate plan.
+DEFAULT_RATE_PLAN = "RES_RURAL"
 
 
 def _num(v):
@@ -24,16 +28,11 @@ def _num(v):
         return None
 
 
-_MONTHS = {
-    name: idx
-    for idx, name in enumerate(
-        [
-            "january", "february", "march", "april", "may", "june", "july",
-            "august", "september", "october", "november", "december",
-        ],
-        start=1,
-    )
-}
+_MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+]
+_MONTHS = {name.lower(): idx for idx, name in enumerate(_MONTH_NAMES, start=1)}
 
 
 def _parse_nbp_date(value) -> Optional[date]:
@@ -45,8 +44,18 @@ def _parse_nbp_date(value) -> Optional[date]:
         return None
 
 
-def first_of_month_iso(today: date) -> str:
-    return today.replace(day=1).isoformat()
+def _portal_date(day: date) -> str:
+    """Format a date the way the hourly API requires: "December 9, 2026"."""
+    return f"{_MONTH_NAMES[day.month - 1]} {day.day}, {day.year}"
+
+
+def _parse_fahrenheit(value) -> Optional[float]:
+    """Parse the portal's temperature strings, e.g. "43&deg;F". Empty -> None."""
+    text = str(value or "").replace("&deg;", "").replace("°", "").strip().rstrip("Ff").strip()
+    try:
+        return float(text) if text else None
+    except ValueError:
+        return None
 
 
 class NBPowerClient:
@@ -56,6 +65,7 @@ class NBPowerClient:
         self._account_number: Optional[str] = None
         self._utility_account_number: Optional[str] = None
         self._meter_number: Optional[str] = None
+        self._rate_plan: Optional[str] = None
 
     @property
     def account_number(self) -> Optional[str]:
@@ -74,6 +84,12 @@ class NBPowerClient:
         """Return the cached meter number, if available."""
 
         return self._meter_number
+
+    @property
+    def rate_plan(self) -> Optional[str]:
+        """Return the rate plan from the meter lookup (e.g. RES_RURAL), if known."""
+
+        return self._rate_plan
 
     # ---- Session priming & login ----
     async def prime_session(self) -> bool:
@@ -198,11 +214,23 @@ class NBPowerClient:
         utility_account_number: str,
         meter_number: str,
         *,
-        mode: str = "M",   # Mi/H/D/M/S
+        mode: str = "M",   # H/D/M/S
         rtype: str = "K",  # K or D
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
+        date_from: Optional[date] = None,
+        date_to: Optional[date] = None,
     ) -> Dict[str, Any]:
+        """Call GetUsageGeneration and return {"result", "data", "raw"}.
+
+        Only hourly mode uses the dates: the API reads them from ``strdate``
+        and ``enddate``, and only when written out as "December 9, 2026";
+        any other format quietly returns no rows. Daily mode always returns
+        the current billing window and monthly mode the full cycle history,
+        whatever dates are sent.
+
+        Raises RuntimeError when the response is not a successful usage
+        payload (for example an expired token), so that an error is never
+        mistaken for "no data".
+        """
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_MODES)}")
         rtype = (rtype or "K").upper()
@@ -213,16 +241,16 @@ class NBPowerClient:
         payload = {
             "Type": rtype,
             "Mode": mode,
-            "strdate": None,
-            "enddate": None,
+            "strdate": _portal_date(date_from) if mode == "H" and date_from else None,
+            "enddate": _portal_date(date_to or date_from) if mode == "H" and date_from else None,
             "date": None,
             "hourlyType": "H",
             "seasonId": "",
             "weatherOverlay": 1,
             "usageyear": "",
             "MeterNumber": meter_number,
-            "DateFromDaily": date_from or "",
-            "DateToDaily": date_to or "",
+            "DateFromDaily": date_from.isoformat() if mode != "H" and date_from else "",
+            "DateToDaily": date_to.isoformat() if mode != "H" and date_to else "",
             "IsNetUsage": "false",
             "IsNewUsageApi": "true",
             "usageType": "e",
@@ -232,28 +260,58 @@ class NBPowerClient:
             "UtilityAccountNumber": utility_account_number,
             "UserType": "Residential",
             "Uom": "kW",
-            "RatePlanCategoryName": "RES_RURAL",
+            "RatePlanCategoryName": self._rate_plan or DEFAULT_RATE_PLAN,
         }
         headers = {"Content-Type": "application/json", "Origin": BASE, "Referer": BASE + "/",
                    "User-Agent": "Mozilla/5.0", "Token": token}
         async with self.session.post(url, json=payload, headers=headers) as resp:
             txt = await resp.text()
             if resp.status != 200:
-                raise RuntimeError(f"usage {resp.status}: {txt}")
+                raise RuntimeError(f"usage HTTP {resp.status}: {txt[:200]}")
+        try:
             j = json.loads(txt)
-            result = j.get("result") or j
-            data = result.get("Data")
-            if isinstance(data, str):
-                try:
-                    data = json.loads(data)
-                except Exception:
-                    pass
-            return {"result": result, "data": data, "raw": j}
+        except json.JSONDecodeError as err:
+            raise RuntimeError(f"usage response is not JSON: {txt[:200]}") from err
+        result = j.get("result") if isinstance(j, dict) else None
+        if (
+            not isinstance(result, dict)
+            or j.get("status_code") not in (200, None)
+            or j.get("responsestatus") not in (1, None)
+        ):
+            raise RuntimeError(
+                f"usage request failed: status_code={j.get('status_code')} "
+                f"responsestatus={j.get('responsestatus')}"
+            )
+        data = result.get("Data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except json.JSONDecodeError:
+                data = None
+        if not isinstance(data, dict) or not isinstance(
+            data.get("objUsageGenerationResultSetTwo"), list
+        ):
+            raise RuntimeError(f"usage response has no usage data: {result.get('Message')!r}")
+        return {"result": result, "data": data, "raw": j}
+
+    async def _usage(self, mode: str, date_from: Optional[date] = None, date_to: Optional[date] = None) -> Dict[str, Any]:
+        if not all([self._token, self._account_number, self._utility_account_number]):
+            raise RuntimeError("Client not bootstrapped")
+        return await self.get_usage_data(
+            self._token,
+            self._account_number,
+            self._utility_account_number,
+            self._meter_number or "",
+            mode=mode,
+            rtype="K",
+            date_from=date_from,
+            date_to=date_to,
+        )
 
     # ---- Normalizers ----
     @staticmethod
     def extract_tentative(payload: dict) -> dict:
-        """Pull MTD + projection from getTentativeData."""
+        """Pull current-cycle totals and the projection from getTentativeData."""
         data = (payload or {}).get("data") or {}
         arr = data.get("getTentativeData") or []
         if not arr or not isinstance(arr, list) or not isinstance(arr[0], dict):
@@ -262,16 +320,49 @@ class NBPowerClient:
         return {
             "so_far_kwh": _num(d.get("SoFar")),
             "so_far_dollars": _num(d.get("SoFarDollar")),
+            # The portal puts the projected kWh in "ProjectedBill";
+            # "ExpectedUsage" is always 0.
             "projected_kwh": _num(d.get("ProjectedBill")),
             "projected_dollars": _num(d.get("ProjectedBillDollar")),
-            "peak_load_kw": _num(d.get("PeakLoad")),
-            "average_kw": _num(d.get("Average")),
-            "highest_kw": _num(d.get("Highest")),
+            # In monthly mode these are per-cycle kWh figures, not kW.
+            "average_cycle_kwh": _num(d.get("Average")),
+            "highest_cycle_kwh": _num(d.get("Highest")),
         }
 
     @staticmethod
+    def extract_cycles(payload: dict) -> list[dict[str, Any]]:
+        """Return completed billing cycles, oldest first.
+
+        Monthly mode pads the list to 36 entries with all-zero months from
+        before the account existed; those are dropped.
+        """
+        data = (payload or {}).get("data") or {}
+        out: list[dict[str, Any]] = []
+        for row in data.get("objUsageGenerationResultSetTwo") or []:
+            if not isinstance(row, dict):
+                continue
+            start = _parse_nbp_date(row.get("FromDate"))
+            end = _parse_nbp_date(row.get("ToDate"))
+            kwh = _num(row.get("Consumption"))
+            cost = _num(row.get("Amount"))
+            if start is None or end is None or not kwh:
+                continue
+            out.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "days": int(row.get("BillingDays") or (end - start).days + 1),
+                    "kwh": kwh,
+                    "cost": cost,
+                    "avg_temperature_f": _parse_fahrenheit(row.get("Avg_fahrenheit")),
+                }
+            )
+        out.sort(key=lambda c: c["start"])
+        return out
+
+    @staticmethod
     def extract_daily(payload: dict) -> list[dict[str, Any]]:
-        """Return one dict per day: date, kwh, cost and the portal's validation status."""
+        """Return one dict per day: date, kwh, cost, validation status and temperatures."""
         data = (payload or {}).get("data") or {}
         rows = data.get("objUsageGenerationResultSetTwo")
         if not isinstance(rows, list):
@@ -281,9 +372,9 @@ class NBPowerClient:
             if not isinstance(row, dict):
                 continue
             day = _parse_nbp_date(row.get("UsageDate") or row.get("DateOfReading"))
-            kwh = _num(row.get("UsageValue"))
+            kwh = _num(row.get("Consumption"))
             if kwh is None:
-                kwh = _num(row.get("Consumption"))
+                kwh = _num(row.get("UsageValue"))
             if day is None or kwh is None:
                 continue
             out.append(
@@ -292,67 +383,48 @@ class NBPowerClient:
                     "kwh": kwh,
                     "cost": _num(row.get("Amount")),
                     "status": row.get("ValidationStatus"),
+                    "avg_temperature_f": _parse_fahrenheit(row.get("Avg_fahrenheit")),
+                    "high_temperature_f": _parse_fahrenheit(row.get("High_fahrenheit")),
+                    "low_temperature_f": _parse_fahrenheit(row.get("Low_fahrenheit")),
                 }
             )
         out.sort(key=lambda r: r["date"])
         return out
 
     @staticmethod
-    def extract_mi_day(payload: dict, target_date: Optional[date] = None) -> dict:
-        """Return a summary for a 15-minute (Mi) usage payload."""
+    def extract_hourly(payload: dict) -> list[dict[str, Any]]:
+        """Return one dict per hour: date, hour (0-23), kwh, cost, status, temperature.
 
+        In hourly rows "High_fahrenheit" holds that hour's outdoor
+        temperature; the low and average fields are empty.
+        """
         data = (payload or {}).get("data") or {}
-        intervals = data.get("objUsageGenerationResultSetTwo")
-        if not isinstance(intervals, list) or not intervals:
-            return {}
-
-        interval_list: list[dict[str, Any]] = []
-        total_kwh = 0.0
-        total_cost = 0.0
-        peak_demand = None
-        usage_present = False
-        cost_present = False
-
-        for row in intervals:
-            usage = _num(row.get("UsageValue"))
-            if usage is None:
-                usage = _num(row.get("Consumption"))
-            demand = _num(row.get("DemandValue"))
-            amount = _num(row.get("Amount"))
-
-            if usage is not None:
-                total_kwh += usage
-                usage_present = True
-            if amount is not None:
-                total_cost += amount
-                cost_present = True
-            if demand is not None:
-                peak_demand = demand if peak_demand is None else max(peak_demand, demand)
-
-            interval_list.append(
+        out: list[dict[str, Any]] = []
+        for row in data.get("objUsageGenerationResultSetTwo") or []:
+            if not isinstance(row, dict):
+                continue
+            day = _parse_nbp_date(row.get("UsageDate"))
+            try:
+                hour = int(str(row.get("Hourly") or "").split(":")[0])
+            except ValueError:
+                continue
+            kwh = _num(row.get("Consumption"))
+            if kwh is None:
+                kwh = _num(row.get("UsageValue"))
+            if day is None or kwh is None or not 0 <= hour <= 23:
+                continue
+            out.append(
                 {
-                    "time": row.get("Hourly"),
-                    "usage_kwh": usage,
-                    "demand_kw": demand,
-                    "cost": amount,
+                    "date": day,
+                    "hour": hour,
+                    "kwh": kwh,
+                    "cost": _num(row.get("Amount")),
                     "status": row.get("ValidationStatus"),
+                    "temperature_f": _parse_fahrenheit(row.get("High_fahrenheit")),
                 }
             )
-
-        result: dict[str, Any] = {
-            "mi_last_date": target_date.isoformat() if isinstance(target_date, date) else None,
-            "mi_interval_count": len(interval_list),
-            "mi_interval_data": interval_list,
-        }
-
-        if usage_present:
-            result["mi_last_total_kwh"] = round(total_kwh, 3)
-        if cost_present:
-            result["mi_last_total_cost"] = round(total_cost, 2)
-        if peak_demand is not None:
-            result["mi_peak_demand_kw"] = peak_demand
-
-        return result
+        out.sort(key=lambda r: (r["date"], r["hour"]))
+        return out
 
     # ---- One-shot bootstrap used by the coordinator ----
     async def ensure_bootstrap(
@@ -375,91 +447,41 @@ class NBPowerClient:
         if account_number and utility_account_number:
             self._account_number = account_number
             self._utility_account_number = utility_account_number
-            if meter_number is not None:
-                self._meter_number = meter_number
-            return
-        v = await self.verify_token(token)
-        result = (v or {}).get("result", {})
-        data = result.get("Data", {}) if isinstance(result, dict) else {}
-        self._account_number = data.get("AccountNumber")
-        self._utility_account_number = data.get("UtilityAccountNumber")
-        if not (self._account_number and self._utility_account_number):
-            raise RuntimeError("Missing account identifiers from VerifyToken")
-        m = await self.meter_info(token, self._account_number, self._utility_account_number)
-        md = (m or {}).get("result", {}).get("MeterDetails") or []
-        if isinstance(md, list) and md:
-            self._meter_number = md[0].get("MeterNumber") or ""
         else:
+            v = await self.verify_token(token)
+            result = (v or {}).get("result", {})
+            data = result.get("Data", {}) if isinstance(result, dict) else {}
+            self._account_number = data.get("AccountNumber")
+            self._utility_account_number = data.get("UtilityAccountNumber")
+            if not (self._account_number and self._utility_account_number):
+                raise RuntimeError("Missing account identifiers from VerifyToken")
+        if meter_number is not None:
+            self._meter_number = meter_number
+        # The meter lookup also gives the account's rate plan, which usage
+        # requests send. It is not stored with the entry, so it is fetched on
+        # every login; on failure the requests fall back to the default plan.
+        try:
+            m = await self.meter_info(token, self._account_number, self._utility_account_number)
+            md = (m or {}).get("result", {}).get("MeterDetails") or []
+            if isinstance(md, list) and md:
+                if not self._meter_number:
+                    self._meter_number = md[0].get("MeterNumber") or ""
+                self._rate_plan = md[0].get("RateName") or None
+        except (aiohttp.ClientError, AttributeError) as err:
+            _LOGGER.debug("NB Power meter lookup failed: %s", err)
+        if self._meter_number is None:
             self._meter_number = ""
 
-    async def fetch_mtd(self, today: Optional[date] = None) -> dict:
-        """Return tentative (MTD) block using monthly mode."""
-        if not all([self._token, self._account_number, self._utility_account_number]):
-            raise RuntimeError("Client not bootstrapped")
-        if not self._meter_number:
-            # still try — some APIs don’t require meter number for monthly
-            self._meter_number = ""
-        today = today or date.today()
-        res = await self.get_usage_data(
-            self._token,
-            self._account_number,
-            self._utility_account_number,
-            self._meter_number,
-            mode="M",
-            rtype="K",
-            date_from=first_of_month_iso(today),
-            date_to=today.isoformat(),
-        )
-        return self.extract_tentative(res)
+    async def fetch_summary(self) -> dict:
+        """Current-cycle totals and projection, plus the completed cycle history."""
+        payload = await self._usage("M")
+        return {**self.extract_tentative(payload), "cycles": self.extract_cycles(payload)}
 
-    async def fetch_daily(
-        self, today: Optional[date] = None, *, lookback_days: int = 35
-    ) -> list[dict[str, Any]]:
-        """Return per-day usage (kWh and dollars) for the current billing window."""
-        if not all([self._token, self._account_number, self._utility_account_number]):
-            raise RuntimeError("Client not bootstrapped")
-        today = today or date.today()
-        payload = await self.get_usage_data(
-            self._token,
-            self._account_number,
-            self._utility_account_number,
-            self._meter_number or "",
-            mode="D",
-            rtype="K",
-            date_from=(today - timedelta(days=lookback_days)).isoformat(),
-            date_to=today.isoformat(),
-        )
-        return self.extract_daily(payload)
+    async def fetch_daily(self) -> list[dict[str, Any]]:
+        """Per-day usage for the current billing window (the API picks the window)."""
+        return self.extract_daily(await self._usage("D"))
 
-    async def fetch_latest_mi_day(
-        self,
-        reference: Optional[date] = None,
-        *,
-        lookback_days: int = 3,
-    ) -> dict:
-        """Fetch the most recent day that has Mi (15-minute) data available."""
-
-        if not all([self._token, self._account_number, self._utility_account_number]):
-            raise RuntimeError("Client not bootstrapped")
-
-        reference = reference or date.today()
-        meter_number = self._meter_number or ""
-
-        for offset in range(1, max(lookback_days, 1) + 1):
-            target_date = reference - timedelta(days=offset)
-            payload = await self.get_usage_data(
-                self._token,
-                self._account_number,
-                self._utility_account_number,
-                meter_number,
-                mode="Mi",
-                rtype="K",
-                date_from=target_date.isoformat(),
-                date_to=target_date.isoformat(),
-            )
-            detail = self.extract_mi_day(payload, target_date)
-            if detail:
-                detail["mi_lookback_days"] = offset
-                return detail
-
-        return {}
+    async def fetch_hourly(self, start: date, end: date) -> list[dict[str, Any]]:
+        """Per-hour usage from ``start`` to ``end`` inclusive. Keep ranges to a
+        month or two: 62 days in one request has been seen to work."""
+        return self.extract_hourly(await self._usage("H", start, end))

@@ -29,5 +29,17 @@
     "abort": {
       "reauth_successful": "Re-authentication successful."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "NB Power bill estimate",
+        "description": "NB Power's online dollar figures appear to cover the energy charge only (they equal kWh × rate). To have the Projected bill sensor estimate your whole bill, enter the fixed charge per billing cycle shown on your bill and the sales tax rate. Leave both at 0 to show the energy charge alone.",
+        "data": {
+          "fixed_charge": "Fixed charge per billing cycle ($)",
+          "tax_percent": "Tax (%)"
+        }
+      }
+    }
   }
 }
